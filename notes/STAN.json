@@ -1,14 +1,14 @@
 {
  "schema": 1,
  "projekt": "Car_chatGPT_integration",
- "czas": "2026-12-09T09:26:26",
+ "czas": "2026-12-09T10:10:22",
  "maszyna": "GEIH38C",
- "ostatnie_zadanie": "chore: sync ZASADY_PRACY to v1.55",
+ "ostatnie_zadanie": "auto-sync 2026-12-09: session notes and tracked work (ZASADY 2.8)",
  "zrobione": "Powstał plan strony do auta na iPada w poziomie, która ma zastąpić pulpit zdalny. Nic jeszcze nie jest wdrożone.",
  "w_toku": "Czekam na twoje odpowiedzi na pięć pytań do planu.",
  "zlecone": {
-  "wykonane": 0,
-  "czeka": 3,
+  "wykonane": 1,
+  "czeka": 2,
   "problem": 0
  }
 }
