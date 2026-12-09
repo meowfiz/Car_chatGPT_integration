@@ -1,14 +1,14 @@
 {
  "schema": 1,
  "projekt": "Car_chatGPT_integration",
- "czas": "2026-12-09T16:07:42",
+ "czas": "2026-12-09T17:01:54",
  "maszyna": "GEIH38C",
  "ostatnie_zadanie": "auto-sync 2026-12-09: session notes and tracked work (ZASADY 2.8)",
  "zrobione": "Strona Pulpit na iPada działa: okna, głos, dźwięk, podsumowanie i zakładki z prawdziwymi danymi. Głos i mikrofon sprawdziłeś na tablecie.",
  "w_toku": "Dom jeszcze nie ma nowego kodu, trzeba go zaktualizować i zrestartować tam przekaźnik.",
  "zlecone": {
-  "wykonane": 1,
-  "czeka": 3,
+  "wykonane": 2,
+  "czeka": 2,
   "problem": 0
  }
 }
