@@ -59,6 +59,7 @@ BEAT_TIMEOUT_S = 10.0
 # the worker TTL (90 s) with room to spare, so a waiting worker still beats often enough
 # to look alive -- a worker that goes quiet while waiting would be reported OFFLINE.
 CLAIM_WAIT_S = 25.0
+REPO_SCAN_EVERY_S = 120.0  # git scan of the clones; the report itself still goes out every pass
 WORKER_VERSION = "1.1"
 READ_ONLY_TOOLS = "Read,Grep,Glob"
 # the map of this machine's clones: one parser, in repo_touch.py, because the PostToolUse hook
@@ -247,15 +248,34 @@ def send_beat(cfg, repo_map, caps=None, running=0):
         return False
 
 
-def send_repo_locations(cfg, repo_map, collector=None):
+def scan_due(cache, key, now, every_s=REPO_SCAN_EVERY_S):
+    """True when the git scan of the clones must run again: first pass, a changed repo map, or the
+    last scan is older than every_s. Pure."""
+    if not cache or cache.get("rows") is None or cache.get("key") != key:
+        return True
+    return (now - float(cache.get("at") or 0.0)) >= every_s
+
+
+def send_repo_locations(cfg, repo_map, collector=None, cache=None, now=None):
     """Report which repositories this machine has and where (change machine-repo-registry).
 
     Separate from the heartbeat for the same reason as send_windows: it shells out to git once
     per repository, and a slow disk must not delay the worker being registered as alive. Never
     raises -- a machine that cannot describe its clones is still a machine that answers questions.
+
+    With `cache` (a dict kept by serve) the rows are re-POSTed every pass -- the server hides
+    reports older than WORKER_TTL (90 s) -- but git runs only every REPO_SCAN_EVERY_S: 4 git calls
+    per clone per pass were 16 092 git processes on 2026-11-28 by 15:45.
     """
     try:
-        rows = (collector or repo_locations.collect)(repo_map)
+        key = tuple(sorted((repo_map or {}).items()))
+        now = time.time() if now is None else now
+        if cache is None or scan_due(cache, key, now):
+            rows = (collector or repo_locations.collect)(repo_map)
+            if cache is not None:
+                cache.update(key=key, at=now, rows=rows)
+        else:
+            rows = cache["rows"]
         api(cfg, "POST", "/api/repos/locations",
             {"machine": machine_name(cfg), "repos": rows}, timeout=BEAT_TIMEOUT_S)
         return len(rows)
@@ -472,6 +492,7 @@ def serve(cfg, once=False, sleep=time.sleep, runner=None):
     # Capabilities are probed once per process, not per poll: 'docker info' costs seconds and the
     # answer does not change while the worker runs (design D7).
     caps = None
+    scan_cache = {}
     while True:
         if not once:
             if owner_elsewhere(read_lock(), os.getpid(), time.time(), poll_s):
@@ -483,7 +504,7 @@ def serve(cfg, once=False, sleep=time.sleep, runner=None):
             caps = capabilities.detect([p for p in repo_map.values() if p])
         send_beat(cfg, repo_map, caps)  # same loop as the claim: no second thread, no second timer
         send_windows(cfg)               # which Claude Code windows are open here (stream C)
-        send_repo_locations(cfg, repo_map)  # which repos this machine has, and where
+        send_repo_locations(cfg, repo_map, cache=scan_cache)  # which repos this machine has, and where
         try:
             # Hold the request open instead of sleeping between polls: the beat interval is still
             # the upper bound on how long we stay quiet, so the server keeps seeing us alive.

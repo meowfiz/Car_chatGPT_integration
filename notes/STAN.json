@@ -1,14 +1,14 @@
 {
  "schema": 1,
  "projekt": "Car_chatGPT_integration",
- "czas": "2026-11-24T13:51:11",
+ "czas": "2026-12-09T09:26:26",
  "maszyna": "GEIH38C",
- "ostatnie_zadanie": "chore: sync ZASADY_PRACY to v1.43",
- "zrobione": "Na stronie do auta jest przycisk zmiany wyglądu: klasyczny, neon fioletowo-pomarańczowy i neon niebieski. Ten sam wygląd działa w konsoli okna.",
- "w_toku": "Restart przekaźnika i sprawdzenie na telefonie.",
+ "ostatnie_zadanie": "chore: sync ZASADY_PRACY to v1.55",
+ "zrobione": "Powstał plan strony do auta na iPada w poziomie, która ma zastąpić pulpit zdalny. Nic jeszcze nie jest wdrożone.",
+ "w_toku": "Czekam na twoje odpowiedzi na pięć pytań do planu.",
  "zlecone": {
   "wykonane": 0,
-  "czeka": 1,
+  "czeka": 3,
   "problem": 0
  }
 }

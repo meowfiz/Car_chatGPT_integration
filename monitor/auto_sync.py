@@ -24,6 +24,18 @@ Guards -- ALL must hold, the first failure stops the run and is written to the r
   G5  after `git fetch`, the upstream is an ancestor of HEAD (nobody pushed from the other machine;
       otherwise commit stays local and the report says so -- never pull/rebase/force automatically).
 
+Hardening (phase 0 of the closing guard, 2026-11-27):
+  * every git call has a timeout (AUTO_SYNC_GIT_TIMEOUT_S, network AUTO_SYNC_GIT_NET_TIMEOUT_S) and the
+    whole process tree is killed; a timeout is a GitTimeout, reported as "git TIMEOUT";
+  * a lock older than AUTO_SYNC_RUN_MAX_S whose pid is alive AND looks like auto_sync is killed (tree),
+    logged and sent as a heartbeat label instead of "another auto-sync is running" forever;
+  * push-only (G1 guards only new commits) pushes existing commits ONLY when today's session note is in
+    HEAD or in the [ahead] commits; otherwise outcome "niedomkniete" (alarm) -- never a faked note.
+    Repos with "note": false keep their behaviour. Generated state files (notes/STAN*.json,
+    notes/STAN_KORPUSU.*) alone never count as "something to commit";
+  * after G4 the upstream is fetched again; if it moved: pull --rebase, G3 again, G4 again only when the
+    rebase brought code (non-notes source files); a conflict aborts the rebase and lists the files.
+
 Every run appends one block to project_files/run_files/auto_sync.log (not in the repo) and posts a
 `label` heartbeat "auto-sync: pushed|local|skipped (<reason>)" so the phone shows the outcome.
 Standard library only, ASCII only. Never raises out of main(): exit code 0 unless --strict.
@@ -59,7 +71,14 @@ NOTE_DIR = "notes/sesje/"
 STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all"]
 TESTS = ["python", "-m", "pytest", "-q", "project_files/python/tests"]
 LOG_REL = os.path.join("project_files", "run_files", "auto_sync.log")
-G4_TIMEOUT_S = 1800   # whole suite; a hung test is reported as G4 TIMEOUT, not as an exception
+GIT_CMD = ["git"]          # tests replace it with a hanging fake
+GIT_TIMEOUT_S = 120        # AUTO_SYNC_GIT_TIMEOUT_S
+GIT_NET_TIMEOUT_S = 300    # AUTO_SYNC_GIT_NET_TIMEOUT_S: fetch / push / pull / ls-remote / clone
+NET_COMMANDS = ("fetch", "push", "pull", "ls-remote", "clone")
+RUN_MAX_S = 5400           # AUTO_SYNC_RUN_MAX_S: a run older than this is hung
+RESYNC_ROUNDS = 3          # post-G4 fetch/rebase/push rounds
+STATE_FILE_PREFIXES = ("notes/STAN.json", "notes/STAN_KORPUSU.")
+G4_TIMEOUT_S = 5400   # whole suite (26.11: 1800 s hit under load; 1.12: 2400 s hit twice, suite alone 33-41 min); a hung test is reported as G4 TIMEOUT, not as an exception
 
 
 # ---------------------------------------------------------------------------------------------
@@ -218,6 +237,80 @@ def deleted_rows(name_status: str) -> list:
     return [ln for ln in name_status.splitlines() if ln[:1] == "D"]
 
 
+CONFLICT_EXEMPT = ("notes/ROZWIAZYWANIE_KONFLIKTOW.md",)
+_CONF_OPEN = "<" * 7 + " "
+_CONF_CLOSE = ">" * 7 + " "
+_CONF_MID = "=" * 7
+
+
+def znaczniki_konfliktu(files: dict, exempt=CONFLICT_EXEMPT) -> list:
+    """G2b (incident 2026-11-24, commit a038517): merge-conflict markers committed into YAML broke
+    12 tests, noticed 22 min later at G4. `files` = {path: added/changed text}. Returns
+    [(path, line_no)] for lines STARTING with the open marker, the close marker or (only when both
+    of those occur in the same text) a lone separator. A lone separator (Markdown/RST heading
+    underline) is ignored. Lines inside ``` fences of *.md files are quotes, not conflicts."""
+    out = []
+    for path, text in sorted(files.items()):
+        p = _norm(path)
+        if p in exempt or not text:
+            continue
+        lines = text.splitlines()
+        fenced, marks, mids = False, [], []
+        for i, ln in enumerate(lines, 1):
+            if p.endswith(".md") and ln.lstrip().startswith("```"):
+                fenced = not fenced
+                continue
+            if fenced:
+                continue
+            if ln.startswith(_CONF_OPEN):
+                marks.append((i, "o"))
+            elif ln.startswith(_CONF_CLOSE):
+                marks.append((i, "c"))
+            elif ln.rstrip() == _CONF_MID:
+                mids.append(i)
+        kinds = {k for _i, k in marks}
+        if "o" in kinds and "c" in kinds:
+            out.extend((path, i) for i in sorted([i for i, _k in marks] + mids))
+    return out
+
+
+def added_text_by_file(diff_text: str) -> dict:
+    """Pure: added lines per file from `git diff -U0` output ({path: '\\n'-joined added lines})."""
+    res, cur = {}, None
+    for ln in diff_text.splitlines():
+        if ln.startswith("+++ "):
+            cur = ln[4:].strip()
+            cur = cur[2:] if cur.startswith("b/") else (None if cur == "/dev/null" else cur)
+            if cur is not None:
+                res.setdefault(cur, [])
+        elif ln.startswith("+") and cur is not None:
+            res[cur].append(ln[1:])
+    return {k: "\n".join(v) for k, v in res.items()}
+
+
+def read_text_files(root: str, paths: list, limit=2_000_000) -> dict:
+    """Working-tree text of `paths`; binary (NUL), missing and huge files are skipped."""
+    out = {}
+    for p in paths:
+        try:
+            fp = os.path.join(root, p)
+            if os.path.getsize(fp) > limit:
+                continue
+            with open(fp, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if b"\0" in data:
+            continue
+        out[p] = data.decode("utf-8", "replace")
+    return out
+
+
+def conflict_report(hits: list) -> str:
+    return "G2b znaczniki konfliktu merge: %s -- rozwiaz konflikt" % ", ".join(
+        "%s:%d" % h for h in hits[:6])
+
+
 def g4_passed(rc: int) -> bool:
     """pytest exit 0 = green; 5 = "no tests collected" (an empty tests/ directory in a young
     publication repo, 2026-10-22: publikacja---jadra-kostnienia stayed local for that). Nothing
@@ -254,8 +347,48 @@ def _pub_route_module(root):
         return None
 
 
+def is_state_file(p: str) -> bool:
+    """Generated per-repo state (notes/STAN.json, notes/STAN_KORPUSU.*): never a reason to commit or to
+    stop a push on its own (spoiwo 2026-11-26: 216 commits unpushed for 48 h)."""
+    n = _norm(p)
+    return any(n.startswith(pre) for pre in STATE_FILE_PREFIXES)
+
+
+def env_seconds(name, default):
+    try:
+        v = int(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+def git_timeout(args):
+    """Seconds allowed for `git <args>` (network commands get the longer limit)."""
+    first = next((x for x in args if not x.startswith("-")), "")
+    if first in NET_COMMANDS:
+        return env_seconds("AUTO_SYNC_GIT_NET_TIMEOUT_S", GIT_NET_TIMEOUT_S)
+    return env_seconds("AUTO_SYNC_GIT_TIMEOUT_S", GIT_TIMEOUT_S)
+
+
+def code_changed(paths) -> bool:
+    """Did a rebase bring code (rule 2.8: G4 is repeated on the new tree)? Source-like files outside
+    notes/ and outside generated state count; notes, docs and state do not."""
+    for p in paths:
+        n = _norm(p)
+        if not n or n.startswith("notes/") or is_state_file(n):
+            continue
+        if n.endswith(RISKY_SUFFIXES) or n.startswith(("monitor/", "project_files/python/", "server/", "tools/", "pack/")):
+            return True
+    return False
+
+
+def is_push_rejected(err: str) -> bool:
+    e = (err or "").lower()
+    return "fetch first" in e or "non-fast-forward" in e or "[rejected]" in e or "failed to push" in e
+
+
 def decide(entries: list, last_commit_paths: list, today: str, allow=None, files=None,
-           need_note=True) -> tuple:
+           need_note=True, ahead_paths=None, n_ahead=None) -> tuple:
     """(action, reason, classification). action: 'commit' | 'push-only' | 'skip'.
 
     need_note=False (`"note": false` in .claude/auto_sync.json) switches G1 off for a CONTENT repo
@@ -264,8 +397,15 @@ def decide(entries: list, last_commit_paths: list, today: str, allow=None, files
     c = classify(entries, allow, files)
     if c["blocked"]:
         return "skip", "G2 tracked artefacts changed: %s" % ", ".join(c["blocked"][:5]), c
+    real = [p for p in c["commit"] if not is_state_file(p)]
+    note_in_ahead = has_today_note(last_commit_paths, today) or has_today_note(ahead_paths or [], today)
+    if c["commit"] and not real and not note_in_ahead and need_note:
+        c = dict(c, state_only=list(c["commit"]), commit=[])   # state files alone: tree counts as clean
     if c["commit"]:
-        if need_note and not has_today_note(c["commit"], today) and not has_today_note(last_commit_paths, today):
+        if need_note and not has_today_note(c["commit"], today) and not note_in_ahead:
+            if n_ahead and not has_today_note(ahead_paths or [], today):
+                return "skip", ("niedomkniete: brak notatki %s (G1), %d commitow [ahead] bez notatki dnia"
+                                % (today, n_ahead)), c
             return "skip", "G1 no session note for %s" % today, c
         risky = risky_leftovers(c["commit"], c["leave"])
         if risky:
@@ -277,26 +417,72 @@ def decide(entries: list, last_commit_paths: list, today: str, allow=None, files
         return "push-only", "tree clean, last commit carries the session note", c
     if not need_note:
         return "push-only", "tree clean, G1 off for this repo (.claude/auto_sync.json)", c
-    # G1 guards NEW commits only. When the tree is already clean, any existing unpushed commit
-    # should be pushed regardless -- blocking the push here is what silently strands commits
-    # made by Claude in rule-2.10 tasks that did not include a session note (e.g. a tools/ fix).
-    return "push-only", "tree clean, pushing existing commits (G1 guards new commits only)", c
+    if has_today_note(ahead_paths or [], today):
+        return "push-only", "tree clean, a [ahead] commit carries the session note", c
+    if n_ahead == 0:
+        return "push-only", "tree clean, nothing ahead", c
+    # Owner decision 2026-11-27: existing commits WITHOUT today's note are NOT pushed (no fake note, no
+    # silent push): alarm "niedomkniete" so the missing note gets written by a human or by Claude.
+    return "skip", ("niedomkniete: brak notatki %s w HEAD ani w commitach [ahead]%s -- napisz notatke sesji"
+                    % (today, "" if n_ahead is None else " (%d commitow)" % n_ahead)), c
 
 
 # ---------------------------------------------------------------------------------------------
 # git plumbing
 # ---------------------------------------------------------------------------------------------
 
+class GitTimeout(RuntimeError):
+    """A git call ran past its limit; its whole process tree was killed."""
+
+
+def kill_tree(pid):
+    """Kill pid and its children (git fetch spawns ssh / git-remote-https that keep the pipes open)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(int(pid))], capture_output=True,
+                           timeout=20, **QUIET_SUBPROCESS)
+        else:
+            import signal
+            try:
+                os.killpg(int(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                os.kill(int(pid), signal.SIGKILL)
+    except Exception:  # noqa: BLE001 - best effort
+        pass
+
+
+def _run_git(args, cwd):
+    """-> (returncode, stdout, stderr); raises GitTimeout after git_timeout(args) seconds."""
+    limit = git_timeout(args)
+    kw = dict(QUIET_SUBPROCESS)
+    if os.name != "nt":
+        kw["start_new_session"] = True
+    p = subprocess.Popen(list(GIT_CMD) + list(args), cwd=cwd, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, **kw)
+    try:
+        out, err = p.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        kill_tree(p.pid)
+        try:
+            p.communicate(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        raise GitTimeout("git %s TIMEOUT po %d s" % (" ".join(args[:3]), limit))
+    return p.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
 def git(args, cwd, check=False, raw=False):
-    r = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", **QUIET_SUBPROCESS)
-    if check and r.returncode != 0:
-        raise RuntimeError("git %s failed (%d): %s" % (" ".join(args), r.returncode, r.stderr.strip()))
-    return r.stdout if raw else r.stdout.strip()
+    rc, out, err = _run_git(args, cwd)
+    if check and rc != 0:
+        raise RuntimeError("git %s failed (%d): %s" % (" ".join(args), rc, err.strip()))
+    return out if raw else out.strip()
 
 
 def repo_root(start):
-    return git(["rev-parse", "--show-toplevel"], start) or start
+    try:
+        return git(["rev-parse", "--show-toplevel"], start) or start
+    except GitTimeout:
+        return start
 
 
 def log_block(root, lines):
@@ -371,15 +557,25 @@ def run(root, dry_run=False):
                 report.append("STAN.json: blad %r -- pomijam" % (e,))
         entries = parse_status(git(STATUS_ARGS, root, check=True, raw=True))
         last_paths = git(["show", "--pretty=format:", "--name-only", "HEAD"], root).splitlines()
-        action, reason, c = decide(entries, last_paths, today, cfg["allow"], cfg["files"], cfg["note"])
+        ahead_paths = [ln for ln in git(["log", "--name-only", "--pretty=format:", "%s..HEAD" % upstream],
+                                        root).splitlines() if ln.strip()]
+        n_ahead = int(git(["rev-list", "--count", "%s..HEAD" % upstream], root) or "0")
+        action, reason, c = decide(entries, last_paths, today, cfg["allow"], cfg["files"], cfg["note"],
+                                   ahead_paths, n_ahead)
         report.append("decision=%s (%s)" % (action, reason))
         if c["leave"]:
             report.append("untracked left alone: %d (e.g. %s)" % (len(c["leave"]), ", ".join(c["leave"][:3])))
+        if c.get("state_only"):
+            report.append("pliki stanu nie blokuja (%d): %s" % (len(c["state_only"]), ", ".join(c["state_only"][:3])))
         if action == "skip":
             return outcome, report
 
         if action == "commit":
-            report.append("to commit: %s" % ", ".join(c["commit"][:12]) + (" ..." if len(c["commit"]) > 12 else ""))
+            hits = znaczniki_konfliktu(read_text_files(root, c["commit"]))
+            if hits:
+                report.append(conflict_report(hits))
+                return outcome, report
+            report.append("to commit:%s" % ", ".join(c["commit"][:12]) + (" ..." if len(c["commit"]) > 12 else ""))
             if not dry_run:
                 git(["add", "-A", "--"] + c["commit"], root, check=True)
                 msg = ("auto-sync %s: session notes and tracked work (ZASADY 2.8)\n\n"
@@ -422,58 +618,115 @@ def run(root, dry_run=False):
                               % (behind, ", dry-run" if dry_run else ""))
                 outcome = "local"
                 return outcome, report
-        dels = deleted_rows(git(["diff", "--name-status", "%s...HEAD" % upstream], root))
-        if dels:
-            allowed, dels = split_deletions(dels, (lambda ps: pr.g3b_for(root, ps)) if pr is not None else None)
-            if allowed:
-                report.append("G3b usuniecia z logiem migracji i plikiem w celu: %d" % len(allowed))
-        if dels:
-            report.append("G3 deletions vs upstream (%d): %s" % (len(dels), "; ".join(dels[:5])))
-            outcome = "local"
-            return outcome, report
-        missing = [p for p in test_paths(cfg["tests"]) if not os.path.exists(os.path.join(root, p))]
-        if missing and len(missing) == len(test_paths(cfg["tests"])):
-            # a repo with no tests at all: say so, do not fake a green run and do not block
-            # forever on pytest exit code 4 ("no tests ran") -- that killed rule 2.9 here
-            report.append("G4 brak testow (%s) -- pominieta" % ", ".join(missing))
-        else:
-            cmd = with_hang_dump(resolve_python(root, cfg["tests"]))
-            report.append("G4 interpreter: %s" % os.path.basename(cmd[0]))
-            try:
-                t = subprocess.run(cmd, cwd=root, capture_output=True, text=True, encoding="utf-8",
-                                   errors="replace", timeout=G4_TIMEOUT_S, **QUIET_SUBPROCESS)
-            except subprocess.TimeoutExpired as exc:
-                # said as a gate, not as "error: TimeoutExpired([...])": the report must name G4
-                report.append("G4 pytest TIMEOUT po %d s -- commit zostaje lokalny" % G4_TIMEOUT_S)
-                hung = hung_test(exc.stderr)
-                if hung:
-                    report.append("G4 zawieszony test (faulthandler): %s" % hung)
-                outcome = "local"
-                return outcome, report
-            tail = (t.stdout.strip().splitlines() or [""])[-1]
-            report.append("G4 pytest rc=%d: %s" % (t.returncode, tail))
-            names = [ln.strip()[:160] for ln in t.stdout.splitlines() if ln.startswith("FAILED ")]
-            if names:
-                report.append("G4 failed tests: %s" % "; ".join(names[:8]))
-            if not g4_passed(t.returncode):
-                outcome = "local"
-                return outcome, report
+        if not _g3(root, upstream, pr, report):
+            return "local", report
+        if not _g4(root, cfg, report):
+            return "local", report
         if dry_run:
             report.append("dry-run: would push %s -> %s" % (branch, upstream))
             outcome = "local"
             return outcome, report
-        git(["push", "-q", "origin", "HEAD"], root, check=True)
-        remote = git(["ls-remote", "origin", branch], root).split()[0:1]
-        head = git(["rev-parse", "HEAD"], root)
-        ok = bool(remote) and remote[0] == head
-        report.append("pushed; ls-remote %s HEAD" % ("==" if ok else "!="))
-        outcome = "pushed" if ok else "local"
-        if ok and not dry_run:
+        ok, outcome = _resync_and_push(root, branch, upstream, cfg, pr, report)
+        if ok:
             _sync_pack(root, report)
         return outcome, report
+    except GitTimeout as e:
+        report.append("git TIMEOUT: %s -- commit zostaje lokalny" % (e,))
+        return "local", report
     except Exception as e:  # never break a session end
         report.append("error: %r" % (e,))
         return outcome, report
+
+
+def _g3(root, upstream, pr, report):
+    """G3 (no deletions vs upstream, G3b exceptions) and G2b (conflict markers in added text). True = holds."""
+    dels = deleted_rows(git(["diff", "--name-status", "%s...HEAD" % upstream], root))
+    if dels:
+        allowed, dels = split_deletions(dels, (lambda ps: pr.g3b_for(root, ps)) if pr is not None else None)
+        if allowed:
+            report.append("G3b usuniecia z logiem migracji i plikiem w celu: %d" % len(allowed))
+    if dels:
+        report.append("G3 deletions vs upstream (%d): %s" % (len(dels), "; ".join(dels[:5])))
+        return False
+    hits = znaczniki_konfliktu(added_text_by_file(
+        git(["diff", "-U0", "--no-color", "%s...HEAD" % upstream], root, raw=True)))
+    if hits:
+        report.append(conflict_report(hits))
+        return False
+    return True
+
+
+def _g4(root, cfg, report):
+    """G4: the repo's tests. True = green (or no tests at all)."""
+    missing = [p for p in test_paths(cfg["tests"]) if not os.path.exists(os.path.join(root, p))]
+    if missing and len(missing) == len(test_paths(cfg["tests"])):
+        # a repo with no tests at all: say so, do not fake a green run and do not block
+        # forever on pytest exit code 4 ("no tests ran") -- that killed rule 2.9 here
+        report.append("G4 brak testow (%s) -- pominieta" % ", ".join(missing))
+        return True
+    cmd = with_hang_dump(resolve_python(root, cfg["tests"]))
+    report.append("G4 interpreter: %s" % os.path.basename(cmd[0]))
+    try:
+        t = subprocess.run(cmd, cwd=root, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=G4_TIMEOUT_S, **QUIET_SUBPROCESS)
+    except subprocess.TimeoutExpired as exc:
+        # said as a gate, not as "error: TimeoutExpired([...])": the report must name G4
+        report.append("G4 pytest TIMEOUT po %d s -- commit zostaje lokalny" % G4_TIMEOUT_S)
+        hung = hung_test(exc.stderr)
+        if hung:
+            report.append("G4 zawieszony test (faulthandler): %s" % hung)
+        return False
+    tail = (t.stdout.strip().splitlines() or [""])[-1]
+    report.append("G4 pytest rc=%d: %s" % (t.returncode, tail))
+    names = [ln.strip()[:160] for ln in t.stdout.splitlines() if ln.startswith("FAILED ")]
+    if names:
+        report.append("G4 failed tests: %s" % "; ".join(names[:8]))
+    return g4_passed(t.returncode)
+
+
+def _resync_and_push(root, branch, upstream, cfg, pr, report):
+    """After G3/G4 (which can take 30 min and the other machine pushes meanwhile): fetch again; when the
+    upstream moved -> pull --rebase (a conflict aborts and lists the files), G3 again, and G4 again ONLY when
+    the rebase brought code (rule 2.8: after a rebase G3 and G4 are re-checked on the new tree; a rebase that
+    only brought notes cannot change a test result, and repeating a 30-min G4 forever would never converge).
+    Push; a rejected push (fetch first) goes round again, at most RESYNC_ROUNDS times.
+    -> (pushed?, outcome)."""
+    for rnd in range(RESYNC_ROUNDS):
+        old_up = git(["rev-parse", upstream], root)
+        git_rc(["fetch", "-q", "origin"], root)
+        new_up = git(["rev-parse", upstream], root)
+        behind = git(["rev-list", "--count", "HEAD..%s" % upstream], root) or "0"
+        if behind != "0":
+            if not cfg["rebase"]:
+                report.append("G5 upstream ruszyl w trakcie G4 (behind %s): rebase wylaczony, commit lokalny" % behind)
+                return False, "local"
+            ok, note = rebase_onto_upstream(root)
+            report.append("G5 upstream ruszyl w trakcie G4 (runda %d, behind %s): %s" % (rnd + 1, behind, note))
+            if not ok:      # note already names the conflicting files (rebase was aborted)
+                return False, "local"
+            changed = git(["diff", "--name-only", old_up, new_up], root).splitlines() if old_up != new_up else []
+            if not _g3(root, upstream, pr, report):
+                return False, "local"
+            if code_changed(changed):
+                report.append("rebase przyniosl kod (%d plikow) -- G4 od nowa" % len(changed))
+                if not _g4(root, cfg, report):
+                    return False, "local"
+                continue      # G4 took time again: look at the upstream once more before pushing
+            report.append("rebase przyniosl tylko notatki/stan (%d plikow) -- G3 ok, G4 bez powtorki" % len(changed))
+        rc, _out = git_rc(["push", "-q", "origin", "HEAD"], root)
+        if rc == 0:
+            remote = git(["ls-remote", "origin", branch], root).split()[0:1]
+            head = git(["rev-parse", "HEAD"], root)
+            ok = bool(remote) and remote[0] == head
+            report.append("pushed; ls-remote %s HEAD" % ("==" if ok else "!="))
+            return ok, ("pushed" if ok else "local")
+        if is_push_rejected(_LAST_ERR[0]):
+            report.append("push odrzucony (druga maszyna pushuje), runda %d: ponawiam fetch/rebase" % (rnd + 1))
+            continue
+        report.append("push nieudany (rc=%d): %s" % (rc, _LAST_ERR[0][:160]))
+        return False, "local"
+    report.append("upstream rusza sie szybciej niz bramki (%d rundy) -- commit zostaje lokalny" % RESYNC_ROUNDS)
+    return False, "local"
 
 
 def remote_ref_action(ls_ok, ls_sha, tracking_sha):
@@ -583,23 +836,100 @@ def heal_stale_rebase(root):
     return "usunieto porzucony %s%s" % (os.path.basename(d), kept)
 
 
-RUN_LOCK_STALE_S = G4_TIMEOUT_S + 1800   # a run never lasts longer; an older lock is a dead process
+RUN_LOCK_STALE_S = RUN_MAX_S   # a run never lasts longer (90 min); an older lock is a hung or dead process
+_LOCK_NOTE = [""]              # what acquire_run_lock did to a stale holder (main() reports it)
 
 
-def lock_decision(info, now, stale_s=RUN_LOCK_STALE_S):
+def run_max_s():
+    return env_seconds("AUTO_SYNC_RUN_MAX_S", RUN_MAX_S)
+
+
+def lock_decision(info, now, stale_s=None):
     """Pure: (run?, why). `info` = (pid, started epoch) of the lock held by another run, or None.
     2026-11-12: Stop/SessionEnd hooks of several windows started auto-sync on the hub at 15:27, 15:35 and
     16:00; three full pytest runs on one tree overlapped and each hit the 1800 s limit (alone: 1053 s)."""
     if not info:
         return True, "wolne"
+    stale_s = run_max_s() if stale_s is None else stale_s
     age = now - info[1]
     if age >= stale_s:
         return True, "zamek po martwym przebiegu (%d s) -- przejmuje" % age
     return False, "inny auto-sync tego repo trwa od %d s (pid %s)" % (age, info[0])
 
 
+def pid_dead(pid):
+    """True only when `pid` is certainly not running (Windows: OpenProcess fails or exit code != STILL_ACTIVE;
+    elsewhere: os.kill(pid, 0)). Unknown or unparsable pid -> False. 2026-11-24: a system crash killed a run at
+    11:05 and its lock blocked every later run for the full stale window (60 min) although the pid was gone."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, pid)           # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() != 5 and k32.GetLastError() != 5   # 5 = access denied = exists
+        try:
+            code = ctypes.c_ulong()
+            return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value != 259   # 259 = STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def pid_cmdline(pid):
+    """Command line of a live pid ('' when unknown). Used so a stale lock whose pid was REUSED by some
+    other program is never killed."""
+    try:
+        pid = int(pid)
+        if os.name == "nt":
+            r = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                "(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine" % pid],
+                               capture_output=True, timeout=30, **QUIET_SUBPROCESS)
+            return r.stdout.decode("utf-8", "replace").strip()
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            return fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def stale_holder_action(pid, alive, cmdline):
+    """Pure: what to do with the holder of a lock older than the run limit.
+    'dead' (nothing to kill), 'kill' (alive and looks like auto_sync), 'foreign' (alive, not auto_sync or
+    unknown: only take the lock over, never kill an unrelated process that reused the pid)."""
+    if not alive:
+        return "dead"
+    return "kill" if "auto_sync" in (cmdline or "") else "foreign"
+
+
+def handle_stale_holder(pid, age, cmdline_of=None, kill=None):
+    """Kill a hung auto_sync (whole tree) and return the note for log/heartbeat; '' when nothing was done."""
+    alive = not pid_dead(pid)
+    act = stale_holder_action(pid, alive, (cmdline_of or pid_cmdline)(pid) if alive else "")
+    if act == "kill":
+        (kill or kill_tree)(pid)
+        return "zawieszony auto-sync (pid %s, %d min) ubity -- przejmuje zamek" % (pid, age // 60)
+    if act == "foreign":
+        return "zamek po pid %s (%d min) zyje, ale to nie auto-sync -- nie ubijam, przejmuje zamek" % (pid, age // 60)
+    return ""
+
+
 def _lock_path(root):
-    return os.path.join(git(["rev-parse", "--absolute-git-dir"], root) or os.path.join(root, ".git"), "auto_sync.lock")
+    try:
+        gd = git(["rev-parse", "--absolute-git-dir"], root)
+    except GitTimeout:
+        gd = ""
+    return os.path.join(gd or os.path.join(root, ".git"), "auto_sync.lock")
 
 
 def acquire_run_lock(root):
@@ -617,7 +947,10 @@ def acquire_run_lock(root):
             info = (pid, float(started))
         except (OSError, ValueError):
             info = ("?", os.path.getmtime(path) if os.path.exists(path) else 0.0)
-        if time.time() - info[1] >= RUN_LOCK_STALE_S:
+        age = time.time() - info[1]
+        if age >= run_max_s():
+            _LOCK_NOTE[0] = handle_stale_holder(info[0], int(age))
+        if age >= run_max_s() or pid_dead(info[0]):
             with open(path, "w", encoding="ascii") as fh:
                 fh.write("%d %f" % (os.getpid(), time.time()))
         return info
@@ -665,10 +998,9 @@ def rebase_outcome(rc, conflicts):
 
 def git_rc(args, cwd):
     """(returncode, stdout) -- git() swallows the code, and here the code is the decision."""
-    r = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", **QUIET_SUBPROCESS)
-    _LAST_ERR[0] = (r.stderr or "").strip()
-    return r.returncode, r.stdout
+    rc, out, err = _run_git(args, cwd)
+    _LAST_ERR[0] = (err or "").strip()
+    return rc, out
 
 
 _LAST_ERR = [""]   # stderr of the last git_rc: "rc=128" alone hid a leftover rebase dir for 3 days
@@ -772,7 +1104,7 @@ def _pull_rebase_once(root):
             _abort_rebase(root)
             return False, "rebase --continue nieudany po auto-rozwiazaniu -- commit lokalny"
         _abort_rebase(root)
-        label = ", ".join(remaining[:3]) if remaining else ", ".join(c.split(":")[0] for c in resolved)
+        label = ", ".join(remaining[:10]) if remaining else ", ".join(c.split(":")[0] for c in resolved)
         return False, "KONFLIKT przy rebase (%s) -- commit zostaje lokalny, rozwiaz recznie" % label
     ok, note = rebase_outcome(rc, [])
     if not ok:
@@ -826,7 +1158,10 @@ def main(argv=None) -> int:
     if a.spawn:
         spawn_detached(root)
         return 0
+    _LOCK_NOTE[0] = ""
     take, why = lock_decision(acquire_run_lock(root), time.time())
+    if _LOCK_NOTE[0]:
+        heartbeat_label(root, "auto-sync: " + _LOCK_NOTE[0])
     if not take:
         outcome, report = "skipped", ["root=%s" % root, "skip: %s" % why]
     else:
@@ -834,10 +1169,14 @@ def main(argv=None) -> int:
             outcome, report = run(root, dry_run=a.dry_run)
         finally:
             release_run_lock(root)
+        if _LOCK_NOTE[0]:
+            report.insert(1, "zamek: " + _LOCK_NOTE[0])
     log_block(root, [outcome] + report)
     reason = report[-1] if report else ""
     if not a.dry_run:
         heartbeat_label(root, "auto-sync: %s (%s)" % (outcome, reason[:50]))
+        if outcome == "skipped" and "niedomkniete" in reason:
+            heartbeat_label(root, "auto-sync ALARM: niedomkniete, brak notatki dnia")
         report_unpushed(root)
     for ln in [outcome] + report:
         print(ln)

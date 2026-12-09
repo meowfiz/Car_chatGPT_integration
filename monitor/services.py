@@ -1262,6 +1262,25 @@ def renew_cert(cert_dir=CERT_DIR, stamp=CERT_STAMP, now=None, run=None):
     return "ok" if r.returncode == 0 and after is not None and after > (days or 0) else "fail"
 
 
+def hub_services(here_file, repo_map):
+    """The hub's monitor/services.py when this copy is not the hub's own, else None. Pure.
+
+    2026-12-03 (home PC): a project's old pack copy of services.py, run by that project's
+    SessionStart hook, started its own old ask_worker (313 git calls in 90 s, console windows
+    flashing) while the hub had the fixed code. Every project now hands start/stop to the hub,
+    so the services always run the hub's current code, whatever pack version a project has."""
+    hub = (repo_map or {}).get("project_integration")
+    if not hub:
+        return None
+    target = os.path.join(hub, "monitor", "services.py")
+    if not os.path.isfile(target):
+        return None
+    hub_root = os.path.normcase(os.path.realpath(hub)).rstrip("\\/") + os.sep
+    if os.path.normcase(os.path.realpath(here_file)).startswith(hub_root):
+        return None  # the hub's own monitor/ or pack/ copy: run here (tests import pack/ directly)
+    return target
+
+
 DELEGATE_TASK = "ClaudeServicesRemoteStart"
 
 
@@ -1315,6 +1334,16 @@ def main(argv=None):
     # window, for an answer nobody reads.
     ap.add_argument("--quiet", action="store_true", help="start, print nothing, do not wait (hooks)")
     args = ap.parse_args(argv)
+
+    if not os.environ.get("SERVICES_NO_HUB"):
+        try:
+            hub = hub_services(__file__, ask_worker.load_repo_map())
+        except Exception:  # noqa: BLE001 -- a broken repo map must not stop the local services
+            hub = None
+        if hub:
+            flags = 0x08000000 if (os.name == "nt" and args.quiet) else 0  # hooks: no window; by hand: keep output
+            return subprocess.run([sys.executable, hub] + list(argv if argv is not None else sys.argv[1:]),
+                                  creationflags=flags).returncode
 
     if (args.start or args.restart) and must_delegate(os.environ, os.name):
         return delegate_to_desktop(argv if argv is not None else sys.argv[1:])
